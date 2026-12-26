@@ -69,10 +69,10 @@ class ConsentWithdraw(BaseModel):
     @classmethod
     def valid_uuid(cls, v):
         try:
-            uuid_module.UUID(v)
+            # Match the canonical text stored by grant_consent.
+            return str(uuid_module.UUID(v))
         except ValueError:
             raise ValueError('consent_id must be a valid UUID')
-        return v
 
 
 class AuditLogResponse(BaseModel):
