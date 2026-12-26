@@ -173,17 +173,19 @@ def get_consents(
 @app.post("/consent/withdraw", response_model=WithdrawResponse)
 def withdraw_consent(withdraw: ConsentWithdraw, db: Session = Depends(get_db), _: str = Depends(verify_api_key)):
     try:
-        consent = db.query(Consent).filter(
+        # Only the request that changes the active row may record a withdrawal.
+        updated = db.query(Consent).filter(
             Consent.id == withdraw.consent_id,
             Consent.user_id == withdraw.user_id,
-            Consent.granted == True
-        ).first()
+            Consent.granted.is_(True),
+        ).update(
+            {Consent.granted: False, Consent.withdrawn_at: utc_now()},
+            synchronize_session=False,
+        )
 
-        if not consent:
+        if not updated:
             raise HTTPException(status_code=404, detail="Consent not found or already withdrawn")
 
-        consent.granted = False  # type: ignore[assignment]  # SQLAlchemy instance attr, not Column
-        consent.withdrawn_at = utc_now()
         log_audit(db, withdraw.user_id, "CONSENT_WITHDRAWN", f"Consent ID: {withdraw.consent_id}")
         db.commit()
         return {"message": "Consent withdrawn successfully"}
