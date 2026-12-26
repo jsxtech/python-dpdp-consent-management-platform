@@ -1,18 +1,22 @@
 """Tests for DPDP Consent Management Platform."""
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 # Set environment BEFORE importing app modules
 os.environ["DATABASE_URL"] = "sqlite://"
 os.environ["API_KEY"] = "test-api-key"
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from main import app, get_db
-from models import Base
+from main import app, get_db, withdraw_consent
+from models import AuditLog, Base, Consent
+from schemas import ConsentWithdraw
 
 # Use StaticPool so all connections share the same in-memory database
 test_engine = create_engine(
@@ -259,11 +263,50 @@ class TestConsentWithdraw:
         assert response.status_code == 200
         assert response.json()["message"] == "Consent withdrawn successfully"
 
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_withdraw_normalizes_uuid(self, compact):
+        consent_id = self._grant_consent()
+        supplied = consent_id.replace("-", "") if compact else consent_id.upper()
+        response = client.post("/consent/withdraw", json={
+            "user_id": "user1", "consent_id": supplied
+        }, headers=HEADERS)
+        assert response.status_code == 200
+        logs = client.get("/audit/user1", headers=HEADERS).json()
+        assert any(log["details"] == f"Consent ID: {consent_id}" for log in logs)
+
     def test_withdraw_consent_not_found(self):
         response = client.post("/consent/withdraw", json={
             "user_id": "user1", "consent_id": "00000000-0000-0000-0000-000000000000"
         }, headers=HEADERS)
         assert response.status_code == 404
+
+    def test_concurrent_withdrawal(self, tmp_path):
+        # Separate connections need a shared file instead of the StaticPool fixture.
+        engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}")
+        sessions = sessionmaker(bind=engine)
+        Base.metadata.create_all(engine)
+        request = ConsentWithdraw(user_id="user1", consent_id="00000000-0000-0000-0000-000000000001")
+        ready = Barrier(2)
+
+        def attempt():
+            with sessions() as db:
+                ready.wait(timeout=5)
+                try:
+                    withdraw_consent(request, db)
+                except HTTPException as error:
+                    return error.status_code
+                return 200
+
+        try:
+            with sessions.begin() as db:
+                db.add(Consent(id=request.consent_id, user_id="user1", purpose="marketing"))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(attempt) for _ in range(2)]
+                assert sorted(f.result() for f in futures) == [200, 404]
+            with sessions() as db:
+                assert db.query(AuditLog).filter_by(action="CONSENT_WITHDRAWN").count() == 1
+        finally:
+            engine.dispose()
 
     def test_double_withdrawal_rejected(self):
         consent_id = self._grant_consent()
@@ -276,6 +319,9 @@ class TestConsentWithdraw:
             "user_id": "user1", "consent_id": consent_id
         }, headers=HEADERS)
         assert response.status_code == 404
+
+        logs = client.get("/audit/user1", headers=HEADERS).json()
+        assert sum(log["action"] == "CONSENT_WITHDRAWN" for log in logs) == 1
 
     def test_withdraw_wrong_user(self):
         consent_id = self._grant_consent()
